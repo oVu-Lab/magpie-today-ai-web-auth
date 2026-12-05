@@ -1,0 +1,29 @@
+{
+  "name": "magpie-today-ai-web-auth",
+  "version": "1.0.0",
+  "description": "Today AI (today.ai) web auth plugin for Magpie with auto cookie extraction, JWT refresh, multi-model switching, and auto-cleanup.",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./server": "./src/index.mjs"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "today-ai",
+    "openai-compatible"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "magpie": {
+    "maxConcurrency": 2
+  },
+  "author": "oVu-Lab",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/oVu-Lab/magpie-today-ai-web-auth.git"
+  }
+}
