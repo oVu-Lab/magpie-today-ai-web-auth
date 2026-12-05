@@ -11,19 +11,30 @@
   "keywords": [
     "magpie",
     "magpie-plugin",
-    "today-ai",
-    "openai-compatible"
+    "opencode",
+    "opencode-plugin",
+    "opencode-provider",
+    "today-ai"
   ],
   "license": "MIT",
   "engines": {
     "node": ">=20"
   },
   "magpie": {
-    "maxConcurrency": 2
+    "name": "Today AI (Web)",
+    "summary": {
+      "en": "Standalone Today AI (today.ai) web provider: auto Chrome/Arc/Brave cookie extraction on macOS, JWT auto-refresh, multi-model switching, and automatic post-turn message deletion.",
+      "zh": "独立 Today AI (today.ai) 网页端供应商插件：macOS 免抓包自动读浏览器 Cookie、JWT 自动续期、多模型真实切换、聊完自动删除不污染主聊。"
+    }
   },
   "author": "oVu-Lab",
   "repository": {
     "type": "git",
     "url": "https://github.com/oVu-Lab/magpie-today-ai-web-auth.git"
-  }
+  },
+  "files": [
+    "src/",
+    "README.md",
+    "LICENSE"
+  ]
 }
