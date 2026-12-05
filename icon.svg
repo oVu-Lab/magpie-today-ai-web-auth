@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF9A44"/>
+      <stop offset="52%" stop-color="#FC6076"/>
+      <stop offset="100%" stop-color="#5B6CFF"/>
+    </linearGradient>
+    <radialGradient id="sunGlow" cx="50%" cy="46%" r="48%">
+      <stop offset="0%" stop-color="#FFFDF5" stop-opacity="1"/>
+      <stop offset="65%" stop-color="#FFE49E" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#FFAE52" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="horizon" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.25"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.25"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="58" fill="url(#bg)"/>
+  <circle cx="128" cy="118" r="76" fill="url(#sunGlow)"/>
+  <circle cx="128" cy="118" r="46" fill="#FFFFFF" fill-opacity="0.96"/>
+  <path d="M128 84 C130.5 104 142 115.5 162 118 C142 120.5 130.5 132 128 152 C125.5 132 114 120.5 94 118 C114 115.5 125.5 104 128 84 Z" fill="#FF7B54"/>
+  <rect x="46" y="176" width="164" height="10" rx="5" fill="url(#horizon)"/>
+  <rect x="76" y="198" width="104" height="8" rx="4" fill="#FFFFFF" fill-opacity="0.65"/>
+</svg>
