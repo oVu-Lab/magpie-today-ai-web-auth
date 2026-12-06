@@ -5,18 +5,66 @@ export const PROVIDER = 'today-ai';
 export const NAME = 'Today AI (Web)';
 export const DEFAULT_ORIGIN = 'https://today.ai';
 
+const MODEL_CAPABILITIES = { tool_call: false };
+
 export const MODELS = {
-  'today-default': { id: 'today-default', name: 'Today AI (Auto / Sunny)', limit: { context: 128000, output: 16384 } },
-  'gpt-6-luna': { id: 'gpt-6-luna', name: 'GPT-6 Luna (1x)', limit: { context: 128000, output: 16384 } },
-  'gpt-6.1-sol': { id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol (Pro 6x)', limit: { context: 128000, output: 16384 } },
-  'claude-sonnet-5-5': { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5 (Pro 8x)', limit: { context: 200000, output: 16384 } },
-  'claude-opus-5-5': { id: 'claude-opus-5-5', name: 'Claude Opus 5.5 (Pro 16x)', limit: { context: 200000, output: 16384 } },
-  'deepseek-v4.1-flash': { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash (1x)', limit: { context: 128000, output: 16384 } },
-  'qwen3.8-flash': { id: 'qwen3.8-flash', name: 'Qwen3.8 Flash (1x)', limit: { context: 128000, output: 16384 } },
-  'glm-5.3-flash': { id: 'glm-5.3-flash', name: 'GLM 5.3 Flash (1x)', limit: { context: 128000, output: 16384 } },
+  'today-default': {
+    id: 'today-default',
+    name: 'Today AI (Auto / Sunny)',
+    capabilities: MODEL_CAPABILITIES,
+    limit: { context: 128000, output: 16384 },
+  },
+  'gpt-6-luna': {
+    id: 'gpt-6-luna',
+    name: 'GPT-6 Luna (1x)',
+    capabilities: MODEL_CAPABILITIES,
+    limit: { context: 128000, output: 16384 },
+  },
+  'gpt-6.1-sol': {
+    id: 'gpt-6.1-sol',
+    name: 'GPT-6.1 Sol (Pro 6x)',
+    capabilities: MODEL_CAPABILITIES,
+    limit: { context: 128000, output: 16384 },
+  },
+  'claude-sonnet-5-5': {
+    id: 'claude-sonnet-5-5',
+    name: 'Claude Sonnet 5.5 (Pro 8x)',
+    capabilities: MODEL_CAPABILITIES,
+    limit: { context: 200000, output: 16384 },
+  },
+  'claude-opus-5-5': {
+    id: 'claude-opus-5-5',
+    name: 'Claude Opus 5.5 (Pro 16x)',
+    capabilities: MODEL_CAPABILITIES,
+    limit: { context: 200000, output: 16384 },
+  },
+  'deepseek-v4.1-flash': {
+    id: 'deepseek-v4.1-flash',
+    name: 'DeepSeek V4.1 Flash (1x)',
+    capabilities: MODEL_CAPABILITIES,
+    limit: { context: 128000, output: 16384 },
+  },
+  'qwen3.8-flash': {
+    id: 'qwen3.8-flash',
+    name: 'Qwen3.8 Flash (1x)',
+    capabilities: MODEL_CAPABILITIES,
+    limit: { context: 128000, output: 16384 },
+  },
+  'glm-5.3-flash': {
+    id: 'glm-5.3-flash',
+    name: 'GLM 5.3 Flash (1x)',
+    capabilities: MODEL_CAPABILITIES,
+    limit: { context: 128000, output: 16384 },
+  },
 };
 
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
+const MAX_POLL_ATTEMPTS = 480;
+const POLL_INTERVAL_MS = 500;
+
+function tokenFingerprint(sessionToken) {
+  return crypto.createHash('sha256').update(String(sessionToken)).digest('hex').slice(0, 16);
+}
 
 function buildCookieHeader(sessionToken) {
   if (!sessionToken) return '';
@@ -28,13 +76,24 @@ function buildCookieHeader(sessionToken) {
 function normalizeContent(content) {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
-    return content.map((p) => (typeof p === 'string' ? p : p?.text || '')).filter(Boolean).join('\n');
+    return content
+      .map((p) => {
+        if (typeof p === 'string') return p;
+        if (p?.type === 'text' && typeof p.text === 'string') return p.text;
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
   }
   return String(content ?? '');
 }
 
 function buildPromptText(messages) {
-  const valid = (messages || []).filter((m) => m && normalizeContent(m.content).trim());
+  const valid = (messages || []).filter((m) => {
+    if (!m) return false;
+    if (m.role === 'tool' || Array.isArray(m.tool_calls)) return false;
+    return normalizeContent(m.content).trim().length > 0;
+  });
   if (valid.length === 0) return '';
   if (valid.length === 1 && valid[0].role === 'user') {
     return normalizeContent(valid[0].content);
@@ -66,48 +125,75 @@ function isReactionOnly(msg) {
   return parts.length > 0 && parts.every((p) => p?.messageType === 'reaction');
 }
 
-async function resolveBearerJwt(origin, authState) {
-  const now = Date.now();
-  if (authState.jwt && authState.jwtExp && authState.jwtExp > now + 60_000) {
-    return authState.jwt;
+function matchesRequestMessage(msg, clientMessageId) {
+  if (!msg) return false;
+  if (msg.originClientMessageId === clientMessageId) return true;
+  if (Array.isArray(msg.originClientMessageIds) && msg.originClientMessageIds.includes(clientMessageId)) {
+    return true;
+  }
+  return false;
+}
+
+class AccountSessionPool {
+  constructor() {
+    this.jwtCache = new Map();
+    this.selectionQueues = new Map();
+    this.lastSelectedOption = new Map();
   }
 
-  if (!authState.sessionToken) {
-    const found = await findTodayAiBrowserSession();
-    if (found?.sessionToken) authState.sessionToken = found.sessionToken;
+  async resolveJwt(origin, sessionToken) {
+    if (!sessionToken) {
+      throw new Error('Today AI 未提供有效登录凭证，请先完成登录');
+    }
+    if (sessionToken.startsWith('eyJ')) {
+      return sessionToken;
+    }
+
+    const fp = tokenFingerprint(sessionToken);
+    const now = Date.now();
+    const cached = this.jwtCache.get(fp);
+    if (cached && cached.exp > now + 60_000) {
+      return cached.jwt;
+    }
+
+    const authHost = `https://auth.${new URL(origin).hostname.replace(/^www\./, '')}`;
+    const res = await fetch(`${authHost}/api/auth/token`, {
+      method: 'GET',
+      headers: {
+        accept: 'application/json',
+        cookie: buildCookieHeader(sessionToken),
+        origin,
+        referer: `${origin}/today`,
+        'user-agent': UA,
+      },
+    });
+
+    if (!res.ok) {
+      const errBody = (await res.text()).slice(0, 160);
+      throw new Error(`刷新 Today AI JWT 失败 (HTTP ${res.status}): ${errBody}`);
+    }
+
+    const data = await res.json();
+    if (!data?.token) {
+      throw new Error('刷新 Today AI JWT 失败: 响应缺少 token 字段');
+    }
+
+    this.jwtCache.set(fp, { jwt: data.token, exp: now + 50 * 60_000 });
+    return data.token;
   }
 
-  const sessionToken = authState.sessionToken;
-  if (!sessionToken) {
-    throw new Error('Today AI 未登录，请在浏览器登录 https://today.ai 后重试');
+  async runSerializedSelection(fp, fn) {
+    const prev = this.selectionQueues.get(fp) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    this.selectionQueues.set(fp, next);
+    try {
+      return await next;
+    } finally {
+      if (this.selectionQueues.get(fp) === next) {
+        this.selectionQueues.delete(fp);
+      }
+    }
   }
-
-  if (sessionToken.startsWith('eyJ')) return sessionToken;
-
-  const res = await fetch('https://auth.today.ai/api/auth/token', {
-    method: 'GET',
-    headers: {
-      accept: 'application/json',
-      cookie: buildCookieHeader(sessionToken),
-      origin,
-      referer: `${origin}/today`,
-      'user-agent': UA,
-    },
-  });
-
-  if (!res.ok) {
-    const errBody = (await res.text()).slice(0, 120);
-    throw new Error(`刷新 Today AI JWT 失败 (HTTP ${res.status}): ${errBody}`);
-  }
-
-  const data = await res.json();
-  if (!data?.token) {
-    throw new Error('刷新 Today AI JWT 失败: 响应缺少 token 字段');
-  }
-
-  authState.jwt = data.token;
-  authState.jwtExp = now + 50 * 60_000;
-  return data.token;
 }
 
 async function cleanupConversationMessages(origin, headers, conversationId, messageIds) {
@@ -123,13 +209,13 @@ async function cleanupConversationMessages(origin, headers, conversationId, mess
       }),
     });
   } catch {
-    // 清理失败不影响主对话返回
+    // 清理失败不影响主请求结果
   }
 }
 
 export const server = async (_input, _options) => {
   const origin = _options?.origin ?? DEFAULT_ORIGIN;
-  const authState = { sessionToken: '', jwt: '', jwtExp: 0, lastModel: '', activeCount: 0, pendingCleanup: new Set(), cleanupConvId: '' };
+  const pool = new AccountSessionPool();
 
   const providerConfig = {
     name: NAME,
@@ -149,23 +235,21 @@ export const server = async (_input, _options) => {
       methods: [
         {
           type: 'oauth',
-          label: 'Sign in with Browser (自动读取 Chrome / Arc / Brave 登录态)',
+          label: 'Sign in with Browser (读取本地浏览器 Cookie)',
           async authorize() {
             return {
               url: `${origin}/today`,
               instructions:
-                '正在自动扫描本机浏览器中的 today.ai 登录 Cookie。\n' +
-                '若 macOS 弹出钥匙串授权框，请输入设备密码并点击「始终允许」（仅首次需要）；不想授权可改用下方手动粘贴模式。',
+                '将读取本机浏览器的 today.ai 登录 Cookie；macOS 可能弹出钥匙串授权框，也可改用下方手动粘贴模式。',
               method: 'auto',
               async callback() {
                 const found = await findTodayAiBrowserSession();
-                if (!found) {
+                if (!found?.sessionToken) {
                   return {
                     type: 'failed',
-                    error: '未在本机浏览器读取到 today.ai 登录态，请先在 Chrome 登录 https://today.ai 或使用手动粘贴模式。',
+                    error: '未读取到 today.ai 登录态，请先登录 https://today.ai 或使用手动粘贴模式。',
                   };
                 }
-                authState.sessionToken = found.sessionToken;
                 return {
                   type: 'success',
                   provider: PROVIDER,
@@ -180,11 +264,10 @@ export const server = async (_input, _options) => {
         },
         {
           type: 'api',
-          label: 'Paste Session Cookie / Token (无需钥匙串授权，手动粘贴)',
+          label: 'Paste Session Cookie / Token',
           async authorize(inputs) {
             const raw = (inputs?.key || inputs?.token || '').trim();
             if (!raw) return { type: 'failed', error: '输入不能为空' };
-            authState.sessionToken = raw;
             return {
               type: 'success',
               provider: PROVIDER,
@@ -196,24 +279,23 @@ export const server = async (_input, _options) => {
       ],
 
       async loader(getAuth) {
-        const syncAuth = async () => {
-          const s = await getAuth();
-          const saved = s?.access || s?.refresh || s?.key;
-          if (saved) authState.sessionToken = saved;
-        };
-        await syncAuth();
-
         return {
           apiKey: 'today-ai-web',
           async fetch(_url, init) {
-            await syncAuth();
+            const authData = await getAuth();
+            const sessionToken = authData?.access || authData?.refresh || authData?.key || '';
+            if (!sessionToken) {
+              throw new Error('Today AI 账号未登录，请先在插件认证中选择浏览器登录或粘贴 Token');
+            }
+
             const body = init?.body ? JSON.parse(init.body) : {};
             const messages = body.messages || [];
             const streaming = body.stream !== false;
             const modelId = body.model || 'today-default';
 
-            const jwt = await resolveBearerJwt(origin, authState);
-            const cookie = buildCookieHeader(authState.sessionToken);
+            const jwt = await pool.resolveJwt(origin, sessionToken);
+            const fp = tokenFingerprint(sessionToken);
+            const cookie = buildCookieHeader(sessionToken);
 
             const commonHeaders = {
               accept: '*/*',
@@ -228,18 +310,29 @@ export const server = async (_input, _options) => {
               'x-device-id': `web_${crypto.randomUUID()}`,
             };
 
-            // 1. 切换模型（若指定了非默认模型）
-            if (modelId && modelId !== 'today-default' && modelId !== authState.lastModel) {
-              const optionId = modelId.startsWith('model.') ? modelId : `model.${modelId}`;
-              const selRes = await fetch(`${origin}/api/cloud/v1/model-services/selection`, {
-                method: 'PUT',
-                headers: commonHeaders,
-                body: JSON.stringify({ optionId }),
+            const targetOptionId =
+              modelId && modelId !== 'today-default'
+                ? modelId.startsWith('model.')
+                  ? modelId
+                  : `model.${modelId}`
+                : 'model.auto';
+
+            if (targetOptionId !== 'model.auto') {
+              await pool.runSerializedSelection(fp, async () => {
+                if (pool.lastSelectedOption.get(fp) === targetOptionId) return;
+                const selRes = await fetch(`${origin}/api/cloud/v1/model-services/selection`, {
+                  method: 'PUT',
+                  headers: commonHeaders,
+                  body: JSON.stringify({ optionId: targetOptionId }),
+                });
+                if (!selRes.ok) {
+                  const errText = (await selRes.text()).slice(0, 160);
+                  throw new Error(`切换模型 ${modelId} 失败 (HTTP ${selRes.status}): ${errText}`);
+                }
+                pool.lastSelectedOption.set(fp, targetOptionId);
               });
-              if (selRes.ok) authState.lastModel = modelId;
             }
 
-            // 2. 投递消息
             const promptText = buildPromptText(messages);
             const clientMessageId = `00001${crypto.randomUUID().replace(/-/g, '').slice(0, 24).toUpperCase()}`;
 
@@ -262,20 +355,21 @@ export const server = async (_input, _options) => {
             const postJson = await postRes.json().catch(() => null);
             let conversationId = postJson?.canonicalMessage?.conversationId || '';
             const trackedIds = new Set();
-            if (postJson?.canonicalMessage?.id) trackedIds.add(postJson.canonicalMessage.id);
+            if (postJson?.canonicalMessage?.id) {
+              trackedIds.add(postJson.canonicalMessage.id);
+            }
 
-            // 3. 轮询规范历史接口并转为 OpenAI SSE，结束后自动删除本轮消息
             const encoder = new TextEncoder();
             const chatId = `chatcmpl-${crypto.randomUUID()}`;
             const created = Math.floor(Date.now() / 1000);
 
             const stream = new ReadableStream({
               async start(controller) {
-                authState.activeCount += 1;
                 let sentLen = 0;
+                let completed = false;
                 try {
-                  for (let i = 0; i < 90; i++) {
-                    await new Promise((r) => setTimeout(r, 400));
+                  for (let i = 0; i < MAX_POLL_ATTEMPTS; i++) {
+                    await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
                     const listRes = await fetch(
                       `${origin}/api/cloud/v1/conversations/messages?isMainChat=true&limit=20`,
                       { method: 'GET', headers: commonHeaders }
@@ -289,7 +383,7 @@ export const server = async (_input, _options) => {
                     }
 
                     for (const m of items) {
-                      if (m.clientMessageId === clientMessageId || (m.originClientMessageId === clientMessageId || (Array.isArray(m.originClientMessageIds) && m.originClientMessageIds.includes(clientMessageId)))) {
+                      if (m.clientMessageId === clientMessageId || matchesRequestMessage(m, clientMessageId)) {
                         if (m.id) trackedIds.add(m.id);
                       }
                     }
@@ -299,7 +393,7 @@ export const server = async (_input, _options) => {
                       .find(
                         (m) =>
                           m.role === 'assistant' &&
-                          (m.originClientMessageId === clientMessageId || (Array.isArray(m.originClientMessageIds) && m.originClientMessageIds.includes(clientMessageId))) &&
+                          matchesRequestMessage(m, clientMessageId) &&
                           !isReactionOnly(m)
                       );
 
@@ -318,7 +412,11 @@ export const server = async (_input, _options) => {
                         controller.enqueue(encoder.encode(`data: ${frame}\n\n`));
                       }
 
-                      if (reply.isFinal === true || reply.state === 'completed' || reply.state === 'failed') {
+                      if (reply.state === 'failed') {
+                        throw new Error('Today AI 助手回复失败 (state: failed)');
+                      }
+
+                      if (reply.isFinal === true || reply.state === 'completed') {
                         const endFrame = JSON.stringify({
                           id: chatId,
                           object: 'chat.completion.chunk',
@@ -327,21 +425,24 @@ export const server = async (_input, _options) => {
                           choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
                         });
                         controller.enqueue(encoder.encode(`data: ${endFrame}\n\ndata: [DONE]\n\n`));
+                        completed = true;
                         return;
                       }
                     }
                   }
-                  controller.enqueue(encoder.encode('data: [DONE]\n\n'));
-                } finally {
-                  for (const id of trackedIds) authState.pendingCleanup.add(id);
-                  if (conversationId) authState.cleanupConvId = conversationId;
-                  authState.activeCount = Math.max(0, authState.activeCount - 1);
-                  if (authState.activeCount === 0 && authState.pendingCleanup.size > 0) {
-                    const ids = [...authState.pendingCleanup];
-                    authState.pendingCleanup.clear();
-                    await cleanupConversationMessages(origin, commonHeaders, authState.cleanupConvId, ids);
+
+                  if (!completed) {
+                    throw new Error(`等待 Today AI 回复超时 (${(MAX_POLL_ATTEMPTS * POLL_INTERVAL_MS) / 1000}s)`);
                   }
-                  controller.close();
+                } catch (err) {
+                  controller.error(err);
+                } finally {
+                  await cleanupConversationMessages(origin, commonHeaders, conversationId, [...trackedIds]);
+                  if (controller.desiredSize !== null) {
+                    try {
+                      controller.close();
+                    } catch {}
+                  }
                 }
               },
             });
