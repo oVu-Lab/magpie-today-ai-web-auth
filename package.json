@@ -1,36 +1,25 @@
 {
   "name": "magpie-today-ai-web-auth",
-  "version": "1.0.0",
-  "description": "Today AI (today.ai) web auth plugin for Magpie with auto cookie extraction, JWT refresh, multi-model switching, and post-turn message deletion.",
+  "version": "1.0.1",
+  "description": "Standalone unofficial Today AI (today.ai) web provider plugin for Magpie",
   "type": "module",
-  "main": "./src/index.mjs",
+  "main": "src/plugin.mjs",
   "exports": {
-    ".": "./src/index.mjs"
+    ".": "./src/plugin.mjs",
+    "./server": "./src/plugin.mjs"
   },
-  "files": [
-    "src/",
-    "README.md",
-    "LICENSE"
-  ],
-  "keywords": [
-    "magpie",
-    "magpie-plugin",
-    "opencode",
-    "opencode-plugin",
-    "opencode-provider",
-    "today-ai"
-  ],
   "license": "MIT",
-  "author": "oVu-Lab",
   "repository": {
     "type": "git",
     "url": "https://github.com/oVu-Lab/magpie-today-ai-web-auth.git"
   },
-  "magpie": {
-    "name": "Today AI (Web)",
-    "summary": {
-      "en": "Standalone Today AI (today.ai) web provider: optional macOS browser cookie lookup or pasted token, JWT refresh, model selection, and post-turn message deletion (does not undo memory ingestion).",
-      "zh": "独立 Today AI（today.ai）网页端供应商插件：支持可选读取 macOS 浏览器 Cookie 或粘贴 Token、JWT 刷新、多模型切换及每轮后的消息删除（无法撤回已进入主聊记忆的内容）。"
-    }
+  "files": [
+    "src/plugin.mjs",
+    "src/browser-cookie.mjs",
+    "README.md",
+    "package.json"
+  ],
+  "scripts": {
+    "test": "node --test"
   }
 }
