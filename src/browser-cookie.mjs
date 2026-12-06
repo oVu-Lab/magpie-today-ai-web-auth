@@ -73,7 +73,7 @@ function extractTokenCandidate(rawBytes) {
   }
 
   for (const text of [utf8, latin1]) {
-    const matches = text.match(/[A-Za-z0-9._~+/=-]{16,}/g);
+    const matches = text.match(/[A-Za-z0-9._~+/=%-]{16,}/g);
     if (matches && matches.length > 0) {
       matches.sort((a, b) => b.length - a.length);
       const cleaned = sanitizeToken(matches[0]);
