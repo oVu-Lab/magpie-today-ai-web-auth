@@ -72,7 +72,6 @@ function extractTokenCandidate(rawBytes) {
     }
   }
 
-  // Prefer the trimmed slice directly after Chromium's 32-byte digest prefix when present
   const trimmedLatin1 = sanitizeToken(latin1);
   if (trimmedLatin1.length >= 16) {
     return trimmedLatin1;
@@ -105,7 +104,6 @@ function decryptChromiumCookie(encryptedValue, password) {
       decipher.final(),
     ]);
 
-    // Chromium v10/v11 prepends a 32-byte domain digest before the cookie value
     if (decrypted.length > 32) {
       const afterDigest = extractTokenCandidate(decrypted.subarray(32));
       if (afterDigest) return afterDigest;
@@ -137,7 +135,7 @@ function extractSessionCookieFromDb(dbPath, password) {
       }
     }
     const sql = `
-      SELECT value, encrypted_value, host_key
+      SELECT value, hex(encrypted_value) AS encrypted_value_hex, host_key
       FROM cookies
       WHERE name = '${COOKIE_NAME}'
         AND (host_key IN ('today.ai', '.today.ai') OR host_key LIKE '%.today.ai')
@@ -145,8 +143,8 @@ function extractSessionCookieFromDb(dbPath, password) {
       LIMIT 5;
     `;
     const raw = execFileSync('sqlite3', ['-readonly', '-json', tmpDb, sql], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
     if (!raw) return '';
     const rows = JSON.parse(raw);
@@ -155,12 +153,8 @@ function extractSessionCookieFromDb(dbPath, password) {
         const cleanVal = extractTokenCandidate(Buffer.from(row.value, 'utf8'));
         if (cleanVal) return cleanVal;
       }
-      if (row.encrypted_value) {
-        const buf = Buffer.isBuffer(row.encrypted_value)
-          ? row.encrypted_value
-          : Array.isArray(row.encrypted_value)
-            ? Buffer.from(row.encrypted_value)
-            : Buffer.from(String(row.encrypted_value), 'base64');
+      if (typeof row.encrypted_value_hex === 'string' && row.encrypted_value_hex.length > 0) {
+        const buf = Buffer.from(row.encrypted_value_hex, 'hex');
         const dec = decryptChromiumCookie(buf, password);
         if (dec) return dec;
       }
