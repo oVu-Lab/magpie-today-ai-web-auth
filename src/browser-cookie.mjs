@@ -46,6 +46,13 @@ function readKeychainPassword(service) {
   }
 }
 
+function sanitizeByteString(value) {
+  if (typeof value !== 'string') return '';
+  // Strip Unicode replacement character (U+FFFD / 65533) and any non-Latin1 characters (> 255)
+  // that would cause `fetch` / `Headers` ByteString conversion to throw.
+  return value.replace(/\uFFFD/g, '').replace(/[^\x20-\x7E]/g, '').trim();
+}
+
 function decryptChromiumCookie(encryptedValue, password) {
   if (!encryptedValue || !Buffer.isBuffer(encryptedValue) || encryptedValue.length === 0) {
     return '';
@@ -60,11 +67,21 @@ function decryptChromiumCookie(encryptedValue, password) {
       decipher.update(encryptedValue.subarray(3)),
       decipher.final(),
     ]);
-    const str = decrypted.toString('utf8');
-    const cleaned = str.replace(/[^\x20-\x7E]/g, '').trim();
-    return cleaned || str.trim();
+    // Trim PKCS#7 padding bytes first, then extract printable ASCII token
+    const padLen = decrypted[decrypted.length - 1];
+    const unpadded =
+      padLen > 0 && padLen <= 16 && decrypted.length >= padLen
+        ? decrypted.subarray(0, decrypted.length - padLen)
+        : decrypted;
+    const rawText = unpadded.toString('latin1');
+    // Match typical session token / JWT characters cleanly
+    const matches = rawText.match(/[A-Za-z0-9._~+/=-]{16,}/g);
+    if (matches && matches.length > 0) {
+      return sanitizeByteString(matches[matches.length - 1]);
+    }
+    return sanitizeByteString(rawText);
   }
-  return encryptedValue.toString('utf8').trim();
+  return sanitizeByteString(encryptedValue.toString('latin1'));
 }
 
 function extractSessionCookieFromDb(dbPath, password) {
@@ -94,7 +111,8 @@ function extractSessionCookieFromDb(dbPath, password) {
     const rows = JSON.parse(raw);
     for (const row of rows) {
       if (typeof row.value === 'string' && row.value.trim()) {
-        return row.value.trim();
+        const cleanVal = sanitizeByteString(row.value);
+        if (cleanVal) return cleanVal;
       }
       if (row.encrypted_value) {
         const buf = Buffer.isBuffer(row.encrypted_value)
