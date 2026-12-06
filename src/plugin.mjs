@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { findTodayAiBrowserSession } from './browser-cookie.mjs';
+import { findTodayAiBrowserSession, resolveSelectedBrowser } from './browser-cookie.mjs';
 
 export const PROVIDER = 'today-ai';
 export const NAME = 'Today AI (Web)';
@@ -72,20 +72,17 @@ function parseCredentialInput(rawInput) {
     return { kind: 'empty', value: '' };
   }
 
-  // Support pasting a full header like "Cookie: ..." or "__Secure-better-auth.session_token=..."
   const cookieMatch = raw.match(/(?:^|;\s*)__Secure-better-auth\.session_token=([^;\s]+)/i);
   if (cookieMatch?.[1]) {
     return { kind: 'cookie', value: cookieMatch[1].trim() };
   }
 
-  // Support pasting "Bearer <jwt>" or raw JWT
   const bearerMatch = raw.match(/^Bearer\s+(.+)$/i);
   const candidate = (bearerMatch?.[1] ?? raw).trim();
   if (candidate.startsWith('eyJ')) {
     return { kind: 'jwt', value: candidate };
   }
 
-  // URL-decode if pasted encoded token, while preserving standard token characters
   let decoded = candidate;
   try {
     if (/%[0-9A-Fa-f]{2}/.test(candidate)) {
@@ -232,7 +229,8 @@ class AccountSessionPool {
   }
 }
 
-async function cleanupConversationMessages(origin, headers, conversationId, messageIds) {
+async function cleanupConversationMessages(origin, headers, conversationId, messageIds, deleteAfterTurn) {
+  if (!deleteAfterTurn) return;
   const uniqueIds = [...new Set((messageIds || []).filter(Boolean))];
   if (!conversationId || uniqueIds.length === 0) return;
   try {
@@ -249,8 +247,40 @@ async function cleanupConversationMessages(origin, headers, conversationId, mess
   }
 }
 
+function makeBrowserAuthMethod(origin, id, label, browserKey) {
+  return {
+    type: 'oauth',
+    label,
+    async authorize() {
+      return {
+        url: `${origin}/today`,
+        instructions: `仅在明确触发此登录方式时读取 ${resolveSelectedBrowser(browserKey)?.label ?? browserKey} 的 today.ai Cookie（macOS 可能弹出钥匙串授权框）；若不想访问钥匙串，请改用手动粘贴模式。`,
+        method: 'auto',
+        async callback() {
+          const found = await findTodayAiBrowserSession(browserKey);
+          if (!found?.sessionToken) {
+            return {
+              type: 'failed',
+              error: `未读取到 ${resolveSelectedBrowser(browserKey)?.label ?? browserKey} 中的 today.ai 登录态，请先登录 https://today.ai 或使用手动粘贴模式。`,
+            };
+          }
+          return {
+            type: 'success',
+            provider: PROVIDER,
+            access: found.sessionToken,
+            key: found.sessionToken,
+            refresh: found.sessionToken,
+            expires: Date.now() + 30 * 24 * 3600 * 1000,
+          };
+        },
+      };
+    },
+  };
+}
+
 export const server = async (_input, _options) => {
   const origin = _options?.origin ?? DEFAULT_ORIGIN;
+  const deleteAfterTurn = _options?.deleteMessagesAfterTurn === true;
   const pool = new AccountSessionPool();
 
   const providerConfig = {
@@ -270,35 +300,6 @@ export const server = async (_input, _options) => {
       provider: PROVIDER,
       methods: [
         {
-          type: 'oauth',
-          label: 'Sign in with Browser (读取本地浏览器 Cookie)',
-          async authorize() {
-            return {
-              url: `${origin}/today`,
-              instructions:
-                '将读取本机浏览器的 today.ai 登录 Cookie；macOS 可能弹出钥匙串授权框，也可改用下方手动粘贴模式。',
-              method: 'auto',
-              async callback() {
-                const found = await findTodayAiBrowserSession();
-                if (!found?.sessionToken) {
-                  return {
-                    type: 'failed',
-                    error: '未读取到 today.ai 登录态，请先登录 https://today.ai 或使用手动粘贴模式。',
-                  };
-                }
-                return {
-                  type: 'success',
-                  provider: PROVIDER,
-                  access: found.sessionToken,
-                  key: found.sessionToken,
-                  refresh: found.sessionToken,
-                  expires: Date.now() + 30 * 24 * 3600 * 1000,
-                };
-              },
-            };
-          },
-        },
-        {
           type: 'api',
           label: 'Paste Session Cookie / Token',
           async authorize(inputs) {
@@ -314,6 +315,10 @@ export const server = async (_input, _options) => {
             };
           },
         },
+        makeBrowserAuthMethod(origin, 'browser-chrome', 'Sign in with Browser: Google Chrome', 'chrome'),
+        makeBrowserAuthMethod(origin, 'browser-arc', 'Sign in with Browser: Arc', 'arc'),
+        makeBrowserAuthMethod(origin, 'browser-brave', 'Sign in with Browser: Brave', 'brave'),
+        makeBrowserAuthMethod(origin, 'browser-edge', 'Sign in with Browser: Microsoft Edge', 'edge'),
       ],
 
       async loader(getAuth) {
@@ -323,7 +328,7 @@ export const server = async (_input, _options) => {
             const authData = await getAuth();
             const rawSession = authData?.access || authData?.refresh || authData?.key || '';
             if (!rawSession) {
-              throw new Error('Today AI 账号未登录，请先在插件认证中选择浏览器登录或粘贴 Token');
+              throw new Error('Today AI 账号未登录，请先在插件认证中粘贴 Token 或选择指定浏览器登录');
             }
 
             const parsed = parseCredentialInput(rawSession);
@@ -477,7 +482,13 @@ export const server = async (_input, _options) => {
                 } catch (err) {
                   controller.error(err);
                 } finally {
-                  await cleanupConversationMessages(origin, commonHeaders, conversationId, [...trackedIds]);
+                  await cleanupConversationMessages(
+                    origin,
+                    commonHeaders,
+                    conversationId,
+                    [...trackedIds],
+                    deleteAfterTurn
+                  );
                   if (controller.desiredSize !== null) {
                     try {
                       controller.close();
