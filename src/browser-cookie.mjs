@@ -72,8 +72,9 @@ function extractTokenCandidate(rawBytes) {
     }
   }
 
+  // Match contiguous non-whitespace printable ASCII runs (including percent-encoding and base64url chars)
   for (const text of [utf8, latin1]) {
-    const matches = text.match(/[A-Za-z0-9._~+/=%-]{16,}/g);
+    const matches = text.match(/[\x21-\x7E]{16,}/g);
     if (matches && matches.length > 0) {
       matches.sort((a, b) => b.length - a.length);
       const cleaned = sanitizeToken(matches[0]);
@@ -105,7 +106,6 @@ function decryptChromiumCookie(encryptedValue, password) {
         ? decrypted.subarray(0, decrypted.length - padLen)
         : decrypted;
 
-    // Try direct payload first, then 32-byte digest-prefixed payload if needed
     return (
       extractTokenCandidate(unpadded) ||
       (unpadded.length > 32 ? extractTokenCandidate(unpadded.subarray(32)) : '')
