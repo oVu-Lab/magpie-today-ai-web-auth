@@ -72,7 +72,12 @@ function extractTokenCandidate(rawBytes) {
     }
   }
 
-  // Match contiguous non-whitespace printable ASCII runs (including percent-encoding and base64url chars)
+  // Prefer the trimmed slice directly after Chromium's 32-byte digest prefix when present
+  const trimmedLatin1 = sanitizeToken(latin1);
+  if (trimmedLatin1.length >= 16) {
+    return trimmedLatin1;
+  }
+
   for (const text of [utf8, latin1]) {
     const matches = text.match(/[\x21-\x7E]{16,}/g);
     if (matches && matches.length > 0) {
@@ -99,6 +104,12 @@ function decryptChromiumCookie(encryptedValue, password) {
       decipher.update(encryptedValue.subarray(3)),
       decipher.final(),
     ]);
+
+    // Chromium v10/v11 prepends a 32-byte domain digest before the cookie value
+    if (decrypted.length > 32) {
+      const afterDigest = extractTokenCandidate(decrypted.subarray(32));
+      if (afterDigest) return afterDigest;
+    }
 
     const padLen = decrypted[decrypted.length - 1];
     const unpadded =
@@ -134,8 +145,8 @@ function extractSessionCookieFromDb(dbPath, password) {
       LIMIT 5;
     `;
     const raw = execFileSync('sqlite3', ['-readonly', '-json', tmpDb, sql], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
     }).trim();
     if (!raw) return '';
     const rows = JSON.parse(raw);
