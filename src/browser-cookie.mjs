@@ -6,33 +6,41 @@ import path from 'node:path';
 
 const COOKIE_NAME = '__Secure-better-auth.session_token';
 
-function getBrowserTargets() {
-  const home = os.homedir();
-  if (process.platform === 'darwin') {
-    return [
-      {
-        label: 'Google Chrome',
-        service: 'Chrome Safe Storage',
-        cookieDb: path.join(home, 'Library/Application Support/Google/Chrome/Default/Cookies'),
-      },
-      {
-        label: 'Arc',
-        service: 'Arc Safe Storage',
-        cookieDb: path.join(home, 'Library/Application Support/Arc/User Data/Default/Cookies'),
-      },
-      {
-        label: 'Brave',
-        service: 'Brave Safe Storage',
-        cookieDb: path.join(home, 'Library/Application Support/BraveSoftware/Brave-Browser/Default/Cookies'),
-      },
-      {
-        label: 'Microsoft Edge',
-        service: 'Microsoft Edge Safe Storage',
-        cookieDb: path.join(home, 'Library/Application Support/Microsoft Edge/Default/Cookies'),
-      },
-    ];
-  }
-  return [];
+const BROWSER_TARGETS = {
+  chrome: {
+    id: 'chrome',
+    label: 'Google Chrome',
+    service: 'Chrome Safe Storage',
+    cookieDb: (home) => path.join(home, 'Library/Application Support/Google/Chrome/Default/Cookies'),
+  },
+  arc: {
+    id: 'arc',
+    label: 'Arc',
+    service: 'Arc Safe Storage',
+    cookieDb: (home) => path.join(home, 'Library/Application Support/Arc/User Data/Default/Cookies'),
+  },
+  brave: {
+    id: 'brave',
+    label: 'Brave',
+    service: 'Brave Safe Storage',
+    cookieDb: (home) => path.join(home, 'Library/Application Support/BraveSoftware/Brave-Browser/Default/Cookies'),
+  },
+  edge: {
+    id: 'edge',
+    label: 'Microsoft Edge',
+    service: 'Microsoft Edge Safe Storage',
+    cookieDb: (home) => path.join(home, 'Library/Application Support/Microsoft Edge/Default/Cookies'),
+  },
+};
+
+export function resolveSelectedBrowser(selection) {
+  const normalized = String(selection ?? '').trim().toLowerCase();
+  if (!normalized) return null;
+  if (normalized === 'google chrome' || normalized === 'chrome') return BROWSER_TARGETS.chrome;
+  if (normalized === 'arc') return BROWSER_TARGETS.arc;
+  if (normalized === 'brave' || normalized === 'brave browser') return BROWSER_TARGETS.brave;
+  if (normalized === 'microsoft edge' || normalized === 'edge') return BROWSER_TARGETS.edge;
+  return null;
 }
 
 function readKeychainPassword(service) {
@@ -48,8 +56,6 @@ function readKeychainPassword(service) {
 
 function sanitizeByteString(value) {
   if (typeof value !== 'string') return '';
-  // Strip Unicode replacement character (U+FFFD / 65533) and any non-Latin1 characters (> 255)
-  // that would cause `fetch` / `Headers` ByteString conversion to throw.
   return value.replace(/\uFFFD/g, '').replace(/[^\x20-\x7E]/g, '').trim();
 }
 
@@ -67,14 +73,12 @@ function decryptChromiumCookie(encryptedValue, password) {
       decipher.update(encryptedValue.subarray(3)),
       decipher.final(),
     ]);
-    // Trim PKCS#7 padding bytes first, then extract printable ASCII token
     const padLen = decrypted[decrypted.length - 1];
     const unpadded =
       padLen > 0 && padLen <= 16 && decrypted.length >= padLen
         ? decrypted.subarray(0, decrypted.length - padLen)
         : decrypted;
     const rawText = unpadded.toString('latin1');
-    // Match typical session token / JWT characters cleanly
     const matches = rawText.match(/[A-Za-z0-9._~+/=-]{16,}/g);
     if (matches && matches.length > 0) {
       return sanitizeByteString(matches[matches.length - 1]);
@@ -132,18 +136,20 @@ function extractSessionCookieFromDb(dbPath, password) {
   }
 }
 
-export async function findTodayAiBrowserSession() {
-  for (const target of getBrowserTargets()) {
-    if (!fs.existsSync(target.cookieDb)) continue;
-    const password = readKeychainPassword(target.service);
-    if (!password) continue;
-    const sessionToken = extractSessionCookieFromDb(target.cookieDb, password);
-    if (sessionToken) {
-      return {
-        browser: target.label,
-        sessionToken,
-      };
-    }
+export async function findTodayAiBrowserSession(browserSelection) {
+  if (process.platform !== 'darwin') return null;
+  const target = resolveSelectedBrowser(browserSelection);
+  if (!target) {
+    return null;
   }
-  return null;
+  const dbPath = target.cookieDb(os.homedir());
+  if (!fs.existsSync(dbPath)) return null;
+  const password = readKeychainPassword(target.service);
+  if (!password) return null;
+  const sessionToken = extractSessionCookieFromDb(dbPath, password);
+  if (!sessionToken) return null;
+  return {
+    browser: target.label,
+    sessionToken,
+  };
 }
