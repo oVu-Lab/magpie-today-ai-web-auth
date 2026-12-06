@@ -1,90 +1,130 @@
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
 
-const BROWSERS = [
-  { name: 'Chrome', service: 'Chrome Safe Storage', account: 'Chrome', dir: 'Google/Chrome' },
-  { name: 'Arc', service: 'Arc Safe Storage', account: 'Arc', dir: 'Arc/User Data' },
-  { name: 'Brave', service: 'Brave Safe Storage', account: 'Brave', dir: 'BraveSoftware/Brave-Browser' },
-  { name: 'Edge', service: 'Microsoft Edge Safe Storage', account: 'Microsoft Edge', dir: 'Microsoft Edge' },
-  { name: 'Chromium', service: 'Chromium Safe Storage', account: 'Chromium', dir: 'Chromium' },
-];
+const COOKIE_NAME = '__Secure-better-auth.session_token';
 
-function getMacDerivedKey(service, account) {
+function getBrowserTargets() {
+  const home = os.homedir();
+  if (process.platform === 'darwin') {
+    return [
+      {
+        label: 'Google Chrome',
+        service: 'Chrome Safe Storage',
+        cookieDb: path.join(home, 'Library/Application Support/Google/Chrome/Default/Cookies'),
+      },
+      {
+        label: 'Arc',
+        service: 'Arc Safe Storage',
+        cookieDb: path.join(home, 'Library/Application Support/Arc/User Data/Default/Cookies'),
+      },
+      {
+        label: 'Brave',
+        service: 'Brave Safe Storage',
+        cookieDb: path.join(home, 'Library/Application Support/BraveSoftware/Brave-Browser/Default/Cookies'),
+      },
+      {
+        label: 'Microsoft Edge',
+        service: 'Microsoft Edge Safe Storage',
+        cookieDb: path.join(home, 'Library/Application Support/Microsoft Edge/Default/Cookies'),
+      },
+    ];
+  }
+  return [];
+}
+
+function readKeychainPassword(service) {
   try {
-    const pass = execFileSync(
-      'security',
-      ['find-generic-password', '-w', '-s', service, '-a', account],
-      { stdio: ['ignore', 'pipe', 'ignore'] }
-    ).toString().trim();
-    if (!pass) return null;
-    return crypto.pbkdf2Sync(pass, 'saltysalt', 1003, 16, 'sha1');
+    return execFileSync('security', ['find-generic-password', '-w', '-s', service], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
   } catch {
-    return null;
+    return '';
   }
 }
 
-function decryptChromiumCookie(encryptedHex, derivedKey) {
-  if (!encryptedHex) return '';
-  const buf = Buffer.from(encryptedHex, 'hex');
-  const prefix = buf.subarray(0, 3).toString('utf8');
-  if (prefix !== 'v10' && prefix !== 'v11') {
-    return buf.toString('utf8');
+function decryptChromiumCookie(encryptedValue, password) {
+  if (!encryptedValue || !Buffer.isBuffer(encryptedValue) || encryptedValue.length === 0) {
+    return '';
   }
-  if (!derivedKey) return '';
-  const iv = Buffer.alloc(16, 0x20);
-  const decipher = crypto.createDecipheriv('aes-128-cbc', derivedKey, iv);
-  decipher.setAutoPadding(true);
-  const decrypted = Buffer.concat([decipher.update(buf.subarray(3)), decipher.final()]);
-  const text = decrypted.toString('utf8');
-  const idx = text.search(/[A-Za-z0-9_-]{16,}\.[A-Za-z0-9%+/=-]{16,}/);
-  return idx >= 0 ? text.slice(idx) : decrypted.subarray(32).toString('utf8');
+  const prefix = encryptedValue.subarray(0, 3).toString('utf8');
+  if (prefix === 'v10' || prefix === 'v11') {
+    if (!password) return '';
+    const key = crypto.pbkdf2Sync(password, 'saltysalt', 1003, 16, 'sha1');
+    const iv = Buffer.alloc(16, 0x20);
+    const decipher = crypto.createDecipheriv('aes-128-cbc', key, iv);
+    const decrypted = Buffer.concat([
+      decipher.update(encryptedValue.subarray(3)),
+      decipher.final(),
+    ]);
+    const str = decrypted.toString('utf8');
+    const cleaned = str.replace(/[^\x20-\x7E]/g, '').trim();
+    return cleaned || str.trim();
+  }
+  return encryptedValue.toString('utf8').trim();
+}
+
+function extractSessionCookieFromDb(dbPath, password) {
+  if (!fs.existsSync(dbPath)) return '';
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'today-cookie-'));
+  const tmpDb = path.join(tmpDir, 'Cookies');
+  try {
+    fs.copyFileSync(dbPath, tmpDb);
+    for (const suffix of ['-wal', '-journal', '-shm']) {
+      if (fs.existsSync(dbPath + suffix)) {
+        fs.copyFileSync(dbPath + suffix, tmpDb + suffix);
+      }
+    }
+    const sql = `
+      SELECT value, encrypted_value, host_key
+      FROM cookies
+      WHERE name = '${COOKIE_NAME}'
+        AND (host_key IN ('today.ai', '.today.ai') OR host_key LIKE '%.today.ai')
+      ORDER BY last_access_utc DESC
+      LIMIT 5;
+    `;
+    const raw = execFileSync('sqlite3', ['-readonly', '-json', tmpDb, sql], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (!raw) return '';
+    const rows = JSON.parse(raw);
+    for (const row of rows) {
+      if (typeof row.value === 'string' && row.value.trim()) {
+        return row.value.trim();
+      }
+      if (row.encrypted_value) {
+        const buf = Buffer.isBuffer(row.encrypted_value)
+          ? row.encrypted_value
+          : Array.isArray(row.encrypted_value)
+            ? Buffer.from(row.encrypted_value)
+            : Buffer.from(String(row.encrypted_value), 'base64');
+        const dec = decryptChromiumCookie(buf, password);
+        if (dec) return dec;
+      }
+    }
+    return '';
+  } catch {
+    return '';
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 export async function findTodayAiBrowserSession() {
-  if (process.platform !== 'darwin') return null;
-  const appSupport = path.join(os.homedir(), 'Library', 'Application Support');
-
-  for (const b of BROWSERS) {
-    const baseDir = path.join(appSupport, b.dir);
-    if (!fs.existsSync(baseDir)) continue;
-
-    const profiles = fs.readdirSync(baseDir).filter(
-      (f) => f === 'Default' || f.startsWith('Profile ')
-    );
-    const derivedKey = getMacDerivedKey(b.service, b.account);
-
-    for (const profile of profiles) {
-      const cookieDb = path.join(baseDir, profile, 'Cookies');
-      if (!fs.existsSync(cookieDb)) continue;
-
-      const tmpDb = path.join(os.tmpdir(), `magpie-today-cookies-${crypto.randomUUID()}.db`);
-      try {
-        fs.copyFileSync(cookieDb, tmpDb);
-        const hexOut = execFileSync(
-          'sqlite3',
-          [
-            tmpDb,
-            "SELECT hex(encrypted_value) FROM cookies WHERE host_key LIKE '%today.ai' AND name = '__Secure-better-auth.session_token' ORDER BY last_access_utc DESC LIMIT 1;"
-          ],
-          { stdio: ['ignore', 'pipe', 'ignore'] }
-        ).toString().trim();
-
-        if (hexOut) {
-          const token = decryptChromiumCookie(hexOut, derivedKey);
-          if (token && token.includes('.')) {
-            return {
-              sessionToken: token,
-              browser: `${b.name} (${profile})`
-            };
-          }
-        }
-      } catch {
-      } finally {
-        try { fs.unlinkSync(tmpDb); } catch {}
-      }
+  for (const target of getBrowserTargets()) {
+    if (!fs.existsSync(target.cookieDb)) continue;
+    const password = readKeychainPassword(target.service);
+    if (!password) continue;
+    const sessionToken = extractSessionCookieFromDb(target.cookieDb, password);
+    if (sessionToken) {
+      return {
+        browser: target.label,
+        sessionToken,
+      };
     }
   }
   return null;
