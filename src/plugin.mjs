@@ -59,8 +59,132 @@ export const MODELS = {
 };
 
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
-const MAX_POLL_ATTEMPTS = 480;
-const POLL_INTERVAL_MS = 500;
+const DEFAULT_MAX_POLL_ATTEMPTS = 480;
+const DEFAULT_POLL_INTERVAL_MS = 500;
+
+class UpstreamHttpError extends Error {
+  constructor(message, { status = 502, statusText = '', body = '', contentType = '', retryAfter = '', signIn = '' } = {}) {
+    super(message);
+    this.name = 'UpstreamHttpError';
+    this.status = status;
+    this.statusText = statusText;
+    this.body = body;
+    this.contentType = contentType;
+    this.retryAfter = retryAfter;
+    if (signIn) {
+      this.signIn = signIn;
+    }
+  }
+}
+
+function errorTypeForStatus(status) {
+  if (status === 401) return 'authentication_error';
+  if (status === 403) return 'permission_error';
+  if (status === 429) return 'rate_limit_error';
+  if (status === 504) return 'timeout_error';
+  if (status >= 400 && status < 500) return 'invalid_request_error';
+  return 'api_error';
+}
+
+function jsonErrorResponse(status, message, { signIn = '', type = '', retryAfter = '' } = {}) {
+  const headers = new Headers({ 'content-type': 'application/json' });
+  if (signIn) headers.set('x-magpie-sign-in', signIn);
+  if (retryAfter) headers.set('retry-after', String(retryAfter));
+  return new Response(
+    JSON.stringify({
+      error: {
+        message,
+        type: type || errorTypeForStatus(status),
+      },
+    }),
+    { status, headers }
+  );
+}
+
+function upstreamErrorToResponse(err) {
+  const status = Number.isFinite(err?.status) ? err.status : 502;
+  const headers = new Headers();
+  if (err?.signIn) headers.set('x-magpie-sign-in', err.signIn);
+  if (err?.retryAfter) headers.set('retry-after', String(err.retryAfter));
+  if (err?.body) {
+    headers.set('content-type', err.contentType || 'text/plain; charset=utf-8');
+    return new Response(err.body, {
+      status,
+      statusText: err.statusText || undefined,
+      headers,
+    });
+  }
+  return jsonErrorResponse(status, err?.message || `Today AI request failed (HTTP ${status})`, {
+    signIn: err?.signIn || '',
+    retryAfter: err?.retryAfter || '',
+  });
+}
+
+async function readUpstreamError(res, fallbackMessage, { signIn = '' } = {}) {
+  const body = await res.text().catch(() => '');
+  const status = res.status || 502;
+  const msg = `${fallbackMessage} (HTTP ${status})${body ? `: ${body.slice(0, 160)}` : ''}`;
+  return new UpstreamHttpError(msg, {
+    status,
+    statusText: res.statusText || '',
+    body,
+    contentType: res.headers?.get?.('content-type') || '',
+    retryAfter: res.headers?.get?.('retry-after') || '',
+    signIn,
+  });
+}
+
+function createAbortError(signal) {
+  if (signal?.reason instanceof Error) {
+    return signal.reason;
+  }
+  const err = new Error(
+    typeof signal?.reason === 'string' && signal.reason
+      ? signal.reason
+      : 'The operation was aborted'
+  );
+  err.name = 'AbortError';
+  return err;
+}
+
+function sleep(ms, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+  if (ms <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+function raceWithAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(createAbortError(signal));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(createAbortError(signal));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
 
 function tokenFingerprint(sessionToken) {
   return crypto.createHash('sha256').update(String(sessionToken)).digest('hex').slice(0, 16);
@@ -168,14 +292,23 @@ function matchesRequestMessage(msg, clientMessageId) {
 class AccountSessionPool {
   constructor() {
     this.jwtCache = new Map();
-    this.selectionQueues = new Map();
+    this.dispatchQueues = new Map();
     this.lastSelectedOption = new Map();
   }
 
-  async resolveJwt(origin, rawCredential) {
+  invalidateJwt(fp) {
+    if (fp) {
+      this.jwtCache.delete(fp);
+    }
+  }
+
+  async resolveJwt(origin, rawCredential, signal) {
     const parsed = parseCredentialInput(rawCredential);
     if (parsed.kind === 'empty' || !parsed.value) {
-      throw new Error('Today AI 未提供有效登录凭证，请先完成登录');
+      throw new UpstreamHttpError('Today AI 未提供有效登录凭证，请先完成登录', {
+        status: 401,
+        signIn: 'expired',
+      });
     }
     if (parsed.kind === 'jwt') {
       return parsed.value;
@@ -199,31 +332,55 @@ class AccountSessionPool {
         referer: `${origin}/today`,
         'user-agent': UA,
       },
+      signal,
     });
 
     if (!res.ok) {
-      const errBody = (await res.text()).slice(0, 160);
-      throw new Error(`刷新 Today AI JWT 失败 (HTTP ${res.status}): ${errBody}`);
+      const isAuthRefused = res.status === 401 || res.status === 403;
+      if (isAuthRefused) {
+        this.jwtCache.delete(fp);
+      }
+      throw await readUpstreamError(res, '刷新 Today AI JWT 失败', {
+        signIn: isAuthRefused ? 'expired' : 'kept',
+      });
     }
 
-    const data = await res.json();
+    const data = await res.json().catch(() => null);
     if (!data?.token) {
-      throw new Error('刷新 Today AI JWT 失败: 响应缺少 token 字段');
+      throw new UpstreamHttpError('刷新 Today AI JWT 失败: 响应缺少 token 字段', {
+        status: 502,
+        signIn: 'kept',
+      });
     }
 
     this.jwtCache.set(fp, { jwt: data.token, exp: now + 50 * 60_000 });
     return data.token;
   }
 
-  async runSerializedSelection(fp, fn) {
-    const prev = this.selectionQueues.get(fp) ?? Promise.resolve();
-    const next = prev.catch(() => {}).then(fn);
-    this.selectionQueues.set(fp, next);
+  // Hold the per-account lock across both model selection PUT and message POST
+  // so concurrent requests for different models never race on the active selection.
+  async runSerializedDispatch(fp, fn, signal) {
+    if (signal?.aborted) {
+      throw createAbortError(signal);
+    }
+    const prev = this.dispatchQueues.get(fp) ?? Promise.resolve();
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const next = prev.catch(() => {}).then(() => gate);
+    this.dispatchQueues.set(fp, next);
+
     try {
-      return await next;
+      await raceWithAbort(prev.catch(() => {}), signal);
+      if (signal?.aborted) {
+        throw createAbortError(signal);
+      }
+      return await fn();
     } finally {
-      if (this.selectionQueues.get(fp) === next) {
-        this.selectionQueues.delete(fp);
+      release();
+      if (this.dispatchQueues.get(fp) === next) {
+        this.dispatchQueues.delete(fp);
       }
     }
   }
@@ -247,7 +404,7 @@ async function cleanupConversationMessages(origin, headers, conversationId, mess
   }
 }
 
-function makeBrowserAuthMethod(origin, id, label, browserKey) {
+function makeBrowserAuthMethod(origin, _id, label, browserKey) {
   return {
     type: 'oauth',
     label,
@@ -281,6 +438,14 @@ function makeBrowserAuthMethod(origin, id, label, browserKey) {
 export const server = async (_input, _options) => {
   const origin = _options?.origin ?? DEFAULT_ORIGIN;
   const deleteAfterTurn = _options?.deleteMessagesAfterTurn === true;
+  const pollIntervalMs =
+    typeof _options?.pollIntervalMs === 'number' && _options.pollIntervalMs >= 0
+      ? _options.pollIntervalMs
+      : DEFAULT_POLL_INTERVAL_MS;
+  const maxPollAttempts =
+    Number.isInteger(_options?.maxPollAttempts) && _options.maxPollAttempts > 0
+      ? _options.maxPollAttempts
+      : DEFAULT_MAX_POLL_ATTEMPTS;
   const pool = new AccountSessionPool();
 
   const providerConfig = {
@@ -325,20 +490,38 @@ export const server = async (_input, _options) => {
         return {
           apiKey: 'today-ai-web',
           async fetch(_url, init) {
+            const signal = init?.signal;
+            if (signal?.aborted) {
+              throw createAbortError(signal);
+            }
+
             const authData = await getAuth();
             const rawSession = authData?.access || authData?.refresh || authData?.key || '';
             if (!rawSession) {
-              throw new Error('Today AI 账号未登录，请先在插件认证中粘贴 Token 或选择指定浏览器登录');
+              return jsonErrorResponse(
+                401,
+                'Today AI 账号未登录，请先在插件认证中粘贴 Token 或选择指定浏览器登录',
+                { signIn: 'expired' }
+              );
             }
 
             const parsed = parseCredentialInput(rawSession);
             const sessionToken = parsed.value;
             const body = init?.body ? JSON.parse(init.body) : {};
             const messages = body.messages || [];
-            const streaming = body.stream !== false;
+            const streaming = body.stream === true;
             const modelId = body.model || 'today-default';
 
-            const jwt = await pool.resolveJwt(origin, rawSession);
+            let jwt;
+            try {
+              jwt = await pool.resolveJwt(origin, rawSession, signal);
+            } catch (err) {
+              if (err instanceof UpstreamHttpError) {
+                return upstreamErrorToResponse(err);
+              }
+              throw err;
+            }
+
             const fp = tokenFingerprint(sessionToken);
             const cookie = buildCookieHeader(sessionToken);
 
@@ -362,163 +545,319 @@ export const server = async (_input, _options) => {
                   : `model.${modelId}`
                 : 'model.auto';
 
-            if (targetOptionId !== 'model.auto') {
-              await pool.runSerializedSelection(fp, async () => {
-                if (pool.lastSelectedOption.get(fp) === targetOptionId) return;
-                const selRes = await fetch(`${origin}/api/cloud/v1/model-services/selection`, {
-                  method: 'PUT',
-                  headers: commonHeaders,
-                  body: JSON.stringify({ optionId: targetOptionId }),
-                });
-                if (!selRes.ok) {
-                  const errText = (await selRes.text()).slice(0, 160);
-                  throw new Error(`切换模型 ${modelId} 失败 (HTTP ${selRes.status}): ${errText}`);
-                }
-                pool.lastSelectedOption.set(fp, targetOptionId);
-              });
-            }
-
             const promptText = buildPromptText(messages);
             const clientMessageId = `00001${crypto.randomUUID().replace(/-/g, '').slice(0, 24).toUpperCase()}`;
 
-            const postRes = await fetch(`${origin}/api/cloud/v1/messages`, {
-              method: 'POST',
-              headers: { ...commonHeaders, 'x-request-id': crypto.randomUUID() },
-              body: JSON.stringify({
-                body: {
-                  parts: [{ id: crypto.randomUUID(), type: 'text', text: promptText }],
-                },
-                clientMessageId,
-                isMainChat: true,
-              }),
-            });
+            let dispatchResult;
+            try {
+              dispatchResult = await pool.runSerializedDispatch(
+                fp,
+                async () => {
+                  if (pool.lastSelectedOption.get(fp) !== targetOptionId) {
+                    const selRes = await fetch(`${origin}/api/cloud/v1/model-services/selection`, {
+                      method: 'PUT',
+                      headers: commonHeaders,
+                      body: JSON.stringify({ optionId: targetOptionId }),
+                      signal,
+                    });
+                    if (!selRes.ok) {
+                      const isAuthExpired = selRes.status === 401;
+                      if (isAuthExpired) {
+                        pool.invalidateJwt(fp);
+                      }
+                      throw await readUpstreamError(selRes, `切换模型 ${modelId} 失败`, {
+                        signIn: isAuthExpired ? 'expired' : 'kept',
+                      });
+                    }
+                    pool.lastSelectedOption.set(fp, targetOptionId);
+                  }
 
-            if (!postRes.ok) {
-              throw new Error(`Today AI 投递消息失败 (${postRes.status}): ${await postRes.text()}`);
+                  const postRes = await fetch(`${origin}/api/cloud/v1/messages`, {
+                    method: 'POST',
+                    headers: { ...commonHeaders, 'x-request-id': crypto.randomUUID() },
+                    body: JSON.stringify({
+                      body: {
+                        parts: [{ id: crypto.randomUUID(), type: 'text', text: promptText }],
+                      },
+                      clientMessageId,
+                      isMainChat: true,
+                    }),
+                    signal,
+                  });
+
+                  if (!postRes.ok) {
+                    const isAuthExpired = postRes.status === 401;
+                    if (isAuthExpired) {
+                      pool.invalidateJwt(fp);
+                    }
+                    throw await readUpstreamError(postRes, 'Today AI 投递消息失败', {
+                      signIn: isAuthExpired ? 'expired' : 'kept',
+                    });
+                  }
+
+                  const postJson = await postRes.json().catch(() => null);
+                  return { postJson };
+                },
+                signal
+              );
+            } catch (err) {
+              if (err instanceof UpstreamHttpError) {
+                return upstreamErrorToResponse(err);
+              }
+              throw err;
             }
 
-            const postJson = await postRes.json().catch(() => null);
+            const postJson = dispatchResult.postJson;
             let conversationId = postJson?.canonicalMessage?.conversationId || '';
             const trackedIds = new Set();
             if (postJson?.canonicalMessage?.id) {
               trackedIds.add(postJson.canonicalMessage.id);
             }
 
-            const encoder = new TextEncoder();
             const chatId = `chatcmpl-${crypto.randomUUID()}`;
             const created = Math.floor(Date.now() / 1000);
+            let sentLen = 0;
+            let cleanedUp = false;
+
+            const runCleanupOnce = async () => {
+              if (cleanedUp) return;
+              cleanedUp = true;
+              await cleanupConversationMessages(
+                origin,
+                commonHeaders,
+                conversationId,
+                [...trackedIds],
+                deleteAfterTurn
+              );
+            };
+
+            const pollOnce = async (pollSignal) => {
+              const listRes = await fetch(
+                `${origin}/api/cloud/v1/conversations/messages?isMainChat=true&limit=20`,
+                { method: 'GET', headers: commonHeaders, signal: pollSignal }
+              );
+
+              if (listRes.status === 401 || listRes.status === 403) {
+                pool.invalidateJwt(fp);
+                const err = await readUpstreamError(listRes, 'Today AI 会话鉴权已失效，请重新登录', {
+                  signIn: 'expired',
+                });
+                return { type: 'auth_error', error: err, response: upstreamErrorToResponse(err) };
+              }
+
+              if (!listRes.ok) {
+                return { type: 'pending', delta: '', fullText: '' };
+              }
+
+              const json = await listRes.json().catch(() => null);
+              const items = json?.data?.items || [];
+              if (!conversationId && items[0]?.conversationId) {
+                conversationId = items[0].conversationId;
+              }
+
+              for (const m of items) {
+                if (m.clientMessageId === clientMessageId || matchesRequestMessage(m, clientMessageId)) {
+                  if (m.id) trackedIds.add(m.id);
+                }
+              }
+
+              const reply = [...items]
+                .reverse()
+                .find(
+                  (m) =>
+                    m.role === 'assistant' &&
+                    matchesRequestMessage(m, clientMessageId) &&
+                    !isReactionOnly(m)
+                );
+
+              if (!reply) {
+                return { type: 'pending', delta: '', fullText: '' };
+              }
+
+              const fullText = extractReplyText(reply);
+              let delta = '';
+              if (fullText.length > sentLen) {
+                delta = fullText.slice(sentLen);
+                sentLen = fullText.length;
+              }
+
+              if (reply.state === 'failed') {
+                return {
+                  type: 'failed',
+                  delta,
+                  fullText,
+                  error: new UpstreamHttpError('Today AI 助手回复失败 (state: failed)', {
+                    status: 502,
+                    signIn: 'kept',
+                  }),
+                };
+              }
+
+              if (reply.isFinal === true || reply.state === 'completed') {
+                return { type: 'completed', delta, fullText };
+              }
+
+              return { type: 'pending', delta, fullText };
+            };
+
+            if (!streaming) {
+              let skipCleanup = false;
+              try {
+                for (let i = 0; i < maxPollAttempts; i++) {
+                  await sleep(pollIntervalMs, signal);
+                  const step = await pollOnce(signal);
+                  if (step.type === 'auth_error') {
+                    skipCleanup = true;
+                    return step.response;
+                  }
+                  if (step.type === 'failed') {
+                    return upstreamErrorToResponse(step.error);
+                  }
+                  if (step.type === 'completed') {
+                    return new Response(
+                      JSON.stringify({
+                        id: chatId,
+                        object: 'chat.completion',
+                        created,
+                        model: modelId,
+                        choices: [
+                          {
+                            index: 0,
+                            message: { role: 'assistant', content: step.fullText },
+                            finish_reason: 'stop',
+                          },
+                        ],
+                      }),
+                      { status: 200, headers: { 'content-type': 'application/json' } }
+                    );
+                  }
+                }
+                return jsonErrorResponse(
+                  504,
+                  `等待 Today AI 回复超时 (${(maxPollAttempts * pollIntervalMs) / 1000}s)`,
+                  { signIn: 'kept', type: 'timeout_error' }
+                );
+              } finally {
+                if (!skipCleanup) {
+                  await runCleanupOnce();
+                }
+              }
+            }
+
+            // Streaming mode: run the first poll before emitting HTTP 200 headers so an
+            // immediate 401/403 or failed reply returns the proper HTTP status and signIn header.
+            let firstStep;
+            try {
+              await sleep(pollIntervalMs, signal);
+              firstStep = await pollOnce(signal);
+            } catch (err) {
+              await runCleanupOnce();
+              throw err;
+            }
+
+            if (firstStep.type === 'auth_error') {
+              return firstStep.response;
+            }
+            if (firstStep.type === 'failed') {
+              await runCleanupOnce();
+              return upstreamErrorToResponse(firstStep.error);
+            }
+
+            const encoder = new TextEncoder();
+            const encodeDeltaFrame = (delta) =>
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  id: chatId,
+                  object: 'chat.completion.chunk',
+                  created,
+                  model: modelId,
+                  choices: [{ index: 0, delta: { content: delta }, finish_reason: null }],
+                })}\n\n`
+              );
+            const encodeEndFrame = () =>
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  id: chatId,
+                  object: 'chat.completion.chunk',
+                  created,
+                  model: modelId,
+                  choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+                })}\n\ndata: [DONE]\n\n`
+              );
+
+            const streamAbort = new AbortController();
+            const onOuterAbort = () => streamAbort.abort(createAbortError(signal));
+            if (signal) {
+              if (signal.aborted) {
+                streamAbort.abort(createAbortError(signal));
+              } else {
+                signal.addEventListener('abort', onOuterAbort, { once: true });
+              }
+            }
 
             const stream = new ReadableStream({
               async start(controller) {
-                let sentLen = 0;
-                let completed = false;
+                let completed = firstStep.type === 'completed';
+                let skipCleanup = false;
+                let terminated = false;
                 try {
-                  for (let i = 0; i < MAX_POLL_ATTEMPTS; i++) {
-                    await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
-                    const listRes = await fetch(
-                      `${origin}/api/cloud/v1/conversations/messages?isMainChat=true&limit=20`,
-                      { method: 'GET', headers: commonHeaders }
-                    );
-                    if (!listRes.ok) continue;
+                  if (firstStep.delta) {
+                    controller.enqueue(encodeDeltaFrame(firstStep.delta));
+                  }
+                  if (completed) {
+                    controller.enqueue(encodeEndFrame());
+                    return;
+                  }
 
-                    const json = await listRes.json();
-                    const items = json?.data?.items || [];
-                    if (!conversationId && items[0]?.conversationId) {
-                      conversationId = items[0].conversationId;
+                  for (let i = 1; i < maxPollAttempts; i++) {
+                    await sleep(pollIntervalMs, streamAbort.signal);
+                    const step = await pollOnce(streamAbort.signal);
+                    if (step.type === 'auth_error') {
+                      skipCleanup = true;
+                      throw step.error;
                     }
-
-                    for (const m of items) {
-                      if (m.clientMessageId === clientMessageId || matchesRequestMessage(m, clientMessageId)) {
-                        if (m.id) trackedIds.add(m.id);
-                      }
+                    if (step.delta) {
+                      controller.enqueue(encodeDeltaFrame(step.delta));
                     }
-
-                    const reply = [...items]
-                      .reverse()
-                      .find(
-                        (m) =>
-                          m.role === 'assistant' &&
-                          matchesRequestMessage(m, clientMessageId) &&
-                          !isReactionOnly(m)
-                      );
-
-                    if (reply) {
-                      const fullText = extractReplyText(reply);
-                      if (fullText.length > sentLen) {
-                        const delta = fullText.slice(sentLen);
-                        sentLen = fullText.length;
-                        const frame = JSON.stringify({
-                          id: chatId,
-                          object: 'chat.completion.chunk',
-                          created,
-                          model: modelId,
-                          choices: [{ index: 0, delta: { content: delta }, finish_reason: null }],
-                        });
-                        controller.enqueue(encoder.encode(`data: ${frame}\n\n`));
-                      }
-
-                      if (reply.state === 'failed') {
-                        throw new Error('Today AI 助手回复失败 (state: failed)');
-                      }
-
-                      if (reply.isFinal === true || reply.state === 'completed') {
-                        const endFrame = JSON.stringify({
-                          id: chatId,
-                          object: 'chat.completion.chunk',
-                          created,
-                          model: modelId,
-                          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-                        });
-                        controller.enqueue(encoder.encode(`data: ${endFrame}\n\ndata: [DONE]\n\n`));
-                        completed = true;
-                        return;
-                      }
+                    if (step.type === 'failed') {
+                      throw step.error;
+                    }
+                    if (step.type === 'completed') {
+                      controller.enqueue(encodeEndFrame());
+                      completed = true;
+                      return;
                     }
                   }
 
                   if (!completed) {
-                    throw new Error(`等待 Today AI 回复超时 (${(MAX_POLL_ATTEMPTS * POLL_INTERVAL_MS) / 1000}s)`);
+                    throw new UpstreamHttpError(
+                      `等待 Today AI 回复超时 (${(maxPollAttempts * pollIntervalMs) / 1000}s)`,
+                      { status: 504, signIn: 'kept' }
+                    );
                   }
                 } catch (err) {
-                  controller.error(err);
+                  terminated = true;
+                  if (!streamAbort.signal.aborted || signal?.aborted) {
+                    try {
+                      controller.error(err);
+                    } catch {}
+                  }
                 } finally {
-                  await cleanupConversationMessages(
-                    origin,
-                    commonHeaders,
-                    conversationId,
-                    [...trackedIds],
-                    deleteAfterTurn
-                  );
-                  if (controller.desiredSize !== null) {
+                  signal?.removeEventListener?.('abort', onOuterAbort);
+                  if (!skipCleanup) {
+                    await runCleanupOnce();
+                  }
+                  if (!terminated && controller.desiredSize !== null) {
                     try {
                       controller.close();
                     } catch {}
                   }
                 }
               },
+              cancel() {
+                streamAbort.abort(createAbortError());
+              },
             });
-
-            if (!streaming) {
-              const raw = await new Response(stream).text();
-              let text = '';
-              for (const line of raw.split('\n')) {
-                if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
-                try {
-                  const f = JSON.parse(line.slice(6));
-                  text += f.choices?.[0]?.delta?.content ?? '';
-                } catch {}
-              }
-              return new Response(
-                JSON.stringify({
-                  id: chatId,
-                  object: 'chat.completion',
-                  created,
-                  model: modelId,
-                  choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
-                }),
-                { status: 200, headers: { 'content-type': 'application/json' } }
-              );
-            }
 
             return new Response(stream, {
               status: 200,

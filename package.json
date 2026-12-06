@@ -1,6 +1,6 @@
 {
   "name": "magpie-today-ai-web-auth",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Standalone unofficial Today AI (today.ai) web provider plugin for Magpie",
   "type": "module",
   "main": "src/plugin.mjs",

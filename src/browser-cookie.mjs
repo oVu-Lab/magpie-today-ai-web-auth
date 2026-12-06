@@ -61,20 +61,18 @@ function sanitizeToken(value) {
 
 function extractTokenCandidate(rawBytes) {
   if (!rawBytes || rawBytes.length === 0) return '';
-  const latin1 = rawBytes.toString('latin1');
-  const utf8 = rawBytes.toString('utf8');
+  const utf8 = rawBytes.toString('utf8').trim();
+  if (/^[\x21-\x7E]{16,}$/.test(utf8)) {
+    return utf8;
+  }
 
+  const latin1 = rawBytes.toString('latin1');
   for (const text of [utf8, latin1]) {
     const jwtMatch = text.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
     if (jwtMatch?.[0]) {
       const cleaned = sanitizeToken(jwtMatch[0]);
       if (cleaned.length >= 16) return cleaned;
     }
-  }
-
-  const trimmedLatin1 = sanitizeToken(latin1);
-  if (trimmedLatin1.length >= 16) {
-    return trimmedLatin1;
   }
 
   for (const text of [utf8, latin1]) {
@@ -89,7 +87,7 @@ function extractTokenCandidate(rawBytes) {
   return '';
 }
 
-function decryptChromiumCookie(encryptedValue, password) {
+export function decryptChromiumCookie(encryptedValue, password, hostKey = '') {
   if (!encryptedValue || !Buffer.isBuffer(encryptedValue) || encryptedValue.length === 0) {
     return '';
   }
@@ -104,21 +102,17 @@ function decryptChromiumCookie(encryptedValue, password) {
       decipher.final(),
     ]);
 
-    if (decrypted.length > 32) {
-      const afterDigest = extractTokenCandidate(decrypted.subarray(32));
-      if (afterDigest) return afterDigest;
+    // Chromium DB v24+ prepends sha256(host_key) (32 bytes) before the cookie value.
+    // Only strip the prefix when it actually matches sha256(host_key) so pre-v24 rows stay intact.
+    let payload = decrypted;
+    if (hostKey && decrypted.length >= 32) {
+      const expectedDigest = crypto.createHash('sha256').update(String(hostKey), 'utf8').digest();
+      if (decrypted.subarray(0, 32).equals(expectedDigest)) {
+        payload = decrypted.subarray(32);
+      }
     }
 
-    const padLen = decrypted[decrypted.length - 1];
-    const unpadded =
-      padLen > 0 && padLen <= 16 && decrypted.length >= padLen
-        ? decrypted.subarray(0, decrypted.length - padLen)
-        : decrypted;
-
-    return (
-      extractTokenCandidate(unpadded) ||
-      (unpadded.length > 32 ? extractTokenCandidate(unpadded.subarray(32)) : '')
-    );
+    return extractTokenCandidate(payload);
   }
   return extractTokenCandidate(encryptedValue);
 }
@@ -155,7 +149,7 @@ function extractSessionCookieFromDb(dbPath, password) {
       }
       if (typeof row.encrypted_value_hex === 'string' && row.encrypted_value_hex.length > 0) {
         const buf = Buffer.from(row.encrypted_value_hex, 'hex');
-        const dec = decryptChromiumCookie(buf, password);
+        const dec = decryptChromiumCookie(buf, password, row.host_key || '');
         if (dec) return dec;
       }
     }
