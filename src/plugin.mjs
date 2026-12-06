@@ -66,11 +66,45 @@ function tokenFingerprint(sessionToken) {
   return crypto.createHash('sha256').update(String(sessionToken)).digest('hex').slice(0, 16);
 }
 
-function buildCookieHeader(sessionToken) {
-  if (!sessionToken) return '';
-  return sessionToken.includes('__Secure-better-auth.session_token=')
-    ? sessionToken
-    : `__Secure-better-auth.session_token=${sessionToken}`;
+function parseCredentialInput(rawInput) {
+  const raw = String(rawInput ?? '').trim();
+  if (!raw) {
+    return { kind: 'empty', value: '' };
+  }
+
+  // Support pasting a full header like "Cookie: ..." or "__Secure-better-auth.session_token=..."
+  const cookieMatch = raw.match(/(?:^|;\s*)__Secure-better-auth\.session_token=([^;\s]+)/i);
+  if (cookieMatch?.[1]) {
+    return { kind: 'cookie', value: cookieMatch[1].trim() };
+  }
+
+  // Support pasting "Bearer <jwt>" or raw JWT
+  const bearerMatch = raw.match(/^Bearer\s+(.+)$/i);
+  const candidate = (bearerMatch?.[1] ?? raw).trim();
+  if (candidate.startsWith('eyJ')) {
+    return { kind: 'jwt', value: candidate };
+  }
+
+  // URL-decode if pasted encoded token, while preserving standard token characters
+  let decoded = candidate;
+  try {
+    if (/%[0-9A-Fa-f]{2}/.test(candidate)) {
+      decoded = decodeURIComponent(candidate);
+    }
+  } catch {
+    decoded = candidate;
+  }
+
+  return { kind: 'cookie', value: decoded.trim() };
+}
+
+function buildCookieHeader(sessionValue) {
+  if (!sessionValue) return '';
+  const trimmed = String(sessionValue).trim();
+  if (trimmed.includes('__Secure-better-auth.session_token=')) {
+    return trimmed;
+  }
+  return `__Secure-better-auth.session_token=${trimmed}`;
 }
 
 function normalizeContent(content) {
@@ -141,14 +175,16 @@ class AccountSessionPool {
     this.lastSelectedOption = new Map();
   }
 
-  async resolveJwt(origin, sessionToken) {
-    if (!sessionToken) {
+  async resolveJwt(origin, rawCredential) {
+    const parsed = parseCredentialInput(rawCredential);
+    if (parsed.kind === 'empty' || !parsed.value) {
       throw new Error('Today AI 未提供有效登录凭证，请先完成登录');
     }
-    if (sessionToken.startsWith('eyJ')) {
-      return sessionToken;
+    if (parsed.kind === 'jwt') {
+      return parsed.value;
     }
 
+    const sessionToken = parsed.value;
     const fp = tokenFingerprint(sessionToken);
     const now = Date.now();
     const cached = this.jwtCache.get(fp);
@@ -266,13 +302,15 @@ export const server = async (_input, _options) => {
           type: 'api',
           label: 'Paste Session Cookie / Token',
           async authorize(inputs) {
-            const raw = (inputs?.key || inputs?.token || '').trim();
-            if (!raw) return { type: 'failed', error: '输入不能为空' };
+            const parsed = parseCredentialInput(inputs?.key || inputs?.token || '');
+            if (parsed.kind === 'empty' || !parsed.value) {
+              return { type: 'failed', error: '输入不能为空' };
+            }
             return {
               type: 'success',
               provider: PROVIDER,
-              access: raw,
-              key: raw,
+              access: parsed.value,
+              key: parsed.value,
             };
           },
         },
@@ -283,17 +321,19 @@ export const server = async (_input, _options) => {
           apiKey: 'today-ai-web',
           async fetch(_url, init) {
             const authData = await getAuth();
-            const sessionToken = authData?.access || authData?.refresh || authData?.key || '';
-            if (!sessionToken) {
+            const rawSession = authData?.access || authData?.refresh || authData?.key || '';
+            if (!rawSession) {
               throw new Error('Today AI 账号未登录，请先在插件认证中选择浏览器登录或粘贴 Token');
             }
 
+            const parsed = parseCredentialInput(rawSession);
+            const sessionToken = parsed.value;
             const body = init?.body ? JSON.parse(init.body) : {};
             const messages = body.messages || [];
             const streaming = body.stream !== false;
             const modelId = body.model || 'today-default';
 
-            const jwt = await pool.resolveJwt(origin, sessionToken);
+            const jwt = await pool.resolveJwt(origin, rawSession);
             const fp = tokenFingerprint(sessionToken);
             const cookie = buildCookieHeader(sessionToken);
 
