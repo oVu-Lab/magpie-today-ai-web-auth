@@ -59,6 +59,34 @@ function sanitizeByteString(value) {
   return value.replace(/\uFFFD/g, '').replace(/[^\x20-\x7E]/g, '').trim();
 }
 
+function extractTokenCandidate(rawBytes) {
+  if (!rawBytes || rawBytes.length === 0) return '';
+  const latin1 = rawBytes.toString('latin1');
+  const utf8 = rawBytes.toString('utf8');
+
+  // Prefer explicit JWT or structured session token inside decrypted payload
+  for (const text of [utf8, latin1]) {
+    const jwtMatch = text.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
+    if (jwtMatch?.[0]) {
+      const cleaned = sanitizeByteString(jwtMatch[0]);
+      if (cleaned.length >= 24) return cleaned;
+    }
+  }
+
+  // Better-Auth session tokens are typically base64url/alphanumeric strings >= 24 chars
+  for (const text of [utf8, latin1]) {
+    const matches = text.match(/[A-Za-z0-9._~-]{24,}/g);
+    if (matches && matches.length > 0) {
+      // Pick the longest clean candidate rather than short prefix fragments like "]A"
+      matches.sort((a, b) => b.length - a.length);
+      const cleaned = sanitizeByteString(matches[0]);
+      if (cleaned.length >= 24) return cleaned;
+    }
+  }
+
+  return '';
+}
+
 function decryptChromiumCookie(encryptedValue, password) {
   if (!encryptedValue || !Buffer.isBuffer(encryptedValue) || encryptedValue.length === 0) {
     return '';
@@ -73,19 +101,18 @@ function decryptChromiumCookie(encryptedValue, password) {
       decipher.update(encryptedValue.subarray(3)),
       decipher.final(),
     ]);
+
     const padLen = decrypted[decrypted.length - 1];
     const unpadded =
       padLen > 0 && padLen <= 16 && decrypted.length >= padLen
         ? decrypted.subarray(0, decrypted.length - padLen)
         : decrypted;
-    const rawText = unpadded.toString('latin1');
-    const matches = rawText.match(/[A-Za-z0-9._~+/=-]{16,}/g);
-    if (matches && matches.length > 0) {
-      return sanitizeByteString(matches[matches.length - 1]);
-    }
-    return sanitizeByteString(rawText);
+
+    // Chromium v10/v11 often prepends a 32-byte domain digest before the token payload
+    const withoutDigest = unpadded.length > 32 ? unpadded.subarray(32) : unpadded;
+    return extractTokenCandidate(withoutDigest) || extractTokenCandidate(unpadded);
   }
-  return sanitizeByteString(encryptedValue.toString('latin1'));
+  return extractTokenCandidate(encryptedValue);
 }
 
 function extractSessionCookieFromDb(dbPath, password) {
@@ -115,7 +142,7 @@ function extractSessionCookieFromDb(dbPath, password) {
     const rows = JSON.parse(raw);
     for (const row of rows) {
       if (typeof row.value === 'string' && row.value.trim()) {
-        const cleanVal = sanitizeByteString(row.value);
+        const cleanVal = extractTokenCandidate(Buffer.from(row.value, 'utf8'));
         if (cleanVal) return cleanVal;
       }
       if (row.encrypted_value) {
