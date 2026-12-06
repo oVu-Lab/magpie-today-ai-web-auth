@@ -54,9 +54,9 @@ function readKeychainPassword(service) {
   }
 }
 
-function sanitizeByteString(value) {
+function sanitizeToken(value) {
   if (typeof value !== 'string') return '';
-  return value.replace(/\uFFFD/g, '').trim();
+  return value.replace(/[\u0000-\u001F\u007F-\u009F\uFFFD]/g, '').trim();
 }
 
 function extractTokenCandidate(rawBytes) {
@@ -67,7 +67,7 @@ function extractTokenCandidate(rawBytes) {
   for (const text of [utf8, latin1]) {
     const jwtMatch = text.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
     if (jwtMatch?.[0]) {
-      const cleaned = sanitizeByteString(jwtMatch[0]);
+      const cleaned = sanitizeToken(jwtMatch[0]);
       if (cleaned.length >= 16) return cleaned;
     }
   }
@@ -76,7 +76,7 @@ function extractTokenCandidate(rawBytes) {
     const matches = text.match(/[A-Za-z0-9._~+/=-]{16,}/g);
     if (matches && matches.length > 0) {
       matches.sort((a, b) => b.length - a.length);
-      const cleaned = sanitizeByteString(matches[0]);
+      const cleaned = sanitizeToken(matches[0]);
       if (cleaned.length >= 16) return cleaned;
     }
   }
